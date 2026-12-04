@@ -141,14 +141,18 @@ void NodeDaemon::Serve() {
   }
 }
 
-void NodeDaemon::EnsureSlots(TrajId id) {
+bool NodeDaemon::EnsureSlots(TrajId id) {
   const uint32_t gpu = policy_.GpuOf(id);
   const std::vector<BlockId>* blocks = policy_.BlocksOf(id);
-  if (gpu >= devices_.size() || blocks == nullptr) return;
+  if (gpu >= devices_.size() || blocks == nullptr) return true;
+  bool ok = true;
   for (BlockId b : *blocks) {
-    // Out of slots only if the HBM budget exceeds the pool (checked at Attach).
-    (void)devices_[gpu]->Ensure(b, config_.policy.layout.PagesFor(policy_.BlockTokens(b)));
+    // The Policy keeps HBM within budget (= the pool), but a block it reclaimed
+    // gives its slots back only once every layer's copy down has finished
+    // (PooledKv::Release). Until then the pool can be short for a moment.
+    ok &= devices_[gpu]->Ensure(b, config_.policy.layout.PagesFor(policy_.BlockTokens(b)));
   }
+  return ok;
 }
 
 void NodeDaemon::Notify(uint32_t gpu, BlockId block, uint32_t layer, uint32_t event) {
@@ -377,6 +381,24 @@ void NodeDaemon::Handle(uint32_t client, const Request& rq, Reply* rp) {
     }
     case Op::kQuery:
       break;
+    case Op::kPlace: {  // the turn scheduler's answer, for an engine that routes turns itself
+      const std::vector<BlockId>* blocks = rq.traj == 0 ? nullptr : policy_.BlocksOf(rq.traj);
+      const bool cold = blocks == nullptr || sched_.Cold(rq.value);  // a new trajectory is a prefill
+      const Ask ask = blocks == nullptr ? AskNew(rq.value, {}) : AskFor(rq.traj, cold ? rq.value : 0);
+      uint32_t gpu = cold ? sched_.PlacePrefill(Loads(), ask, NowMs()) : sched_.PlaceDecode(Loads(), ask, NowMs());
+      if (gpu == TurnScheduler::kNone) {
+        // nothing has room now: where most of its KV already is, else the
+        // GPU with the most free HBM (the Policy queues it there)
+        uint32_t best = TurnScheduler::kNone;
+        for (uint32_t g = 0; g < ask.resident.size(); ++g) {
+          if (ask.resident[g] > 0 && (best == TurnScheduler::kNone || ask.resident[g] > ask.resident[best])) best = g;
+        }
+        gpu = best != TurnScheduler::kNone ? best : Fallback(TurnScheduler::kNone);
+      }
+      rp->value = gpu;
+      rp->count = cold ? 1 : 0;  // 1 = a COLD (prefill) turn
+      break;
+    }
     case Op::kAttach: {
       const uint64_t pool = uint64_t{static_cast<uint32_t>(rq.value)} *
                             config_.policy.layout.PageBytes() * config_.policy.layout.num_layers;
@@ -396,7 +418,24 @@ void NodeDaemon::Handle(uint32_t client, const Request& rq, Reply* rp) {
       break;
     }
     case Op::kSlots: {  // the session's page table, from page rq.value on
-      EnsureSlots(rq.traj);
+      if (!EnsureSlots(rq.traj)) {
+        // a short table would let the engine write KV past its pages: say
+        // "busy" instead; the engine retries once reclaimed slots come back
+        const uint32_t g = policy_.GpuOf(rq.traj);
+        FitHbm(g);
+        static auto last = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last > std::chrono::seconds(1)) {
+          last = now;
+          std::fprintf(stderr, "sl_daemon: pool full for traj %llu (needs %u pages): free slots %u of %u; %s\n",
+                       static_cast<unsigned long long>(rq.traj),
+                       config_.policy.layout.PagesFor(policy_.TokensOf(rq.traj)),
+                       g < devices_.size() ? devices_[g]->FreeSlots() : 0u,
+                       g < devices_.size() ? devices_[g]->slots() : 0u, policy_.Describe(g).c_str());
+        }
+        s = Status::Busy("KV pool momentarily full (reclaimed pages still copying down)");
+        break;
+      }
       const uint32_t gpu = policy_.GpuOf(rq.traj);
       const std::vector<BlockId>* blocks = policy_.BlocksOf(rq.traj);
       if (gpu >= devices_.size() || blocks == nullptr) {

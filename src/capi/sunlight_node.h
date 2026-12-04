@@ -54,11 +54,17 @@ typedef struct sl_daemon_config {
   uint64_t disk_bytes;            // SSD capacity (0 = unlimited)
   uint64_t timeout_ms;            // an engine silent this long is dead (0 = default 3000)
   int strict;                     // 1 = refuse to start if memlock / HugePages / binding are wrong
+  uint32_t decode_cap;            // turn scheduler: decodes per GPU before it counts as full (0 = default 64);
+                                  // lower spreads decodes over more GPUs at low concurrency
 } sl_daemon_config;
 
 // Starts serving on its own threads. *warnings (optional, valid until
 // sl_daemon_stop) is what the startup checks found; "" if all is well.
 int sl_daemon_start(const sl_daemon_config* config, sl_daemon** out, const char** warnings);
+// The daemon's counters (copies, drops, where resumes' KV came from, ...) as a
+// JSON object, written to buf (room for n bytes, NUL included). Returns the
+// length it needs: call again with a bigger buf if that is >= n.
+uint64_t sl_daemon_stats(sl_daemon* d, char* buf, uint64_t n);
 void sl_daemon_stop(sl_daemon* d);
 
 // ---- an engine process -------------------------------------------------------------
@@ -113,6 +119,11 @@ typedef struct sl_info {
   uint8_t needs_recompute;
 } sl_info;
 int sl_query(sl_client* c, uint64_t id, sl_info* info);
+// Where a turn should run (the daemon's turn scheduler; changes nothing): of
+// session `id` (0 = a new one) bringing `new_tokens` new tokens. *gpu: the GPU;
+// *cold = 1 if it is a prefill (a new session, a long observation), 0 if a
+// decode. For an engine that routes turns between its GPUs itself.
+int sl_place(sl_client* c, uint64_t id, uint64_t new_tokens, uint32_t* gpu, int32_t* cold);
 
 // ---- RL ----------------------------------------------------------------------------
 

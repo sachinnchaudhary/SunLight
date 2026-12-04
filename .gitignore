@@ -1,0 +1,10 @@
+build/
+out/
+.cache/
+compile_commands.json
+*.o
+*.a
+*.so
+__pycache__/
+notes.txt
+modal

@@ -55,6 +55,9 @@ class NodeClient {
     bool needs_recompute = false;
   };
   Status Query(TrajId id, Info* info);
+  // Where a turn of `id` (0 = a new trajectory) with `new_tokens` new tokens
+  // should run, as the turn scheduler sees it now; *cold = it is a prefill.
+  Status Place(TrajId id, uint64_t new_tokens, uint32_t* gpu, bool* cold);
 
   // ---- the GPU side (one engine process per GPU) ----
   // Join `gpu` and map the daemon's KV pool there (CUDA: OpenKvPool(*pool_handle)):

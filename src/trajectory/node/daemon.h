@@ -43,6 +43,7 @@ namespace sunlight::trajectory::node {
         static Status Create(DaemonConfig config, const GpuFactory& make_gpu, std::unique_ptr<NodeDaemon>* out);
         // What the startup checks found; empty when the node is set up right.
         const std::string& warnings() const { return warnings_; }
+        std::string StatsJson() const { return policy_.StatsJson(); }  // benchmarks
         ~NodeDaemon();
         NodeDaemon(const NodeDaemon&) = delete;
         NodeDaemon& operator=(const NodeDaemon&) = delete;
@@ -63,7 +64,7 @@ namespace sunlight::trajectory::node {
         uint32_t Fallback(uint32_t exclude) const;  // no room anywhere: the GPU with most free HBM
         void Track(TrajId id, uint64_t prefill_tokens);  // where it runs now, and its pending prefill
         bool Push(Channel* ch, const Reply& rp);
-        void EnsureSlots(TrajId id);  // page slots for every block of a leased session
+        bool EnsureSlots(TrajId id);  // page slots for every block of a leased session; false = pool full for now
         void Notify(uint32_t gpu, BlockId block, uint32_t layer, uint32_t event);  // pipeline thread
         void Post(uint32_t gpu, const Note& note);  // to the engine attached to gpu
 

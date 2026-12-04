@@ -63,6 +63,7 @@ namespace sunlight::trajectory::node {
         kSlots,        // the session's page table on its GPU
         kEventHandle,  // one of a GPU's interprocess "layer ready" events
         kHandoff,      // prefill done: park it and resume it on a decode GPU
+        kPlace,        // where a turn should run (changes nothing): traj (0 = new), value = its new tokens
     };
 
     constexpr uint32_t kMaxIds = 64;

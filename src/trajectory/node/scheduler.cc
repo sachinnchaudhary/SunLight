@@ -62,16 +62,31 @@ uint32_t TurnScheduler::PlaceDecode(const std::vector<GpuLoad>& load, const Ask&
            Fits(load[g], ask, g);
   };
   uint32_t pick = kNone;
-  // 1. all of its KV is already in a decode GPU's HBM: zero copies.
-  for (uint32_t g = 0; g < n && pick == kNone; ++g) {
-    if (usable(g) && ask.bytes > 0 && g < ask.resident.size() && ask.resident[g] >= ask.bytes) pick = g;
+  // the least loaded decode GPU with room: what "balanced" is measured against
+  uint32_t fewest = UINT32_MAX;
+  for (uint32_t g = 0; g < n; ++g) {
+    if (usable(g) && load[g].decodes < fewest) fewest = load[g].decodes;
   }
-  // 2-3. a decode GPU with room: home socket first; pack onto the busiest.
+  // 1. all of its KV is already in a decode GPU's HBM: zero copies -- unless
+  //    (spreading) that GPU is more than rebalance_slack decodes above the
+  //    least loaded one: then moving is cheaper than the imbalance.
+  for (uint32_t g = 0; g < n && pick == kNone; ++g) {
+    if (!usable(g) || ask.bytes == 0 || g >= ask.resident.size() || ask.resident[g] < ask.bytes) continue;
+    if (config_.decode_spread && load[g].decodes > fewest + config_.rebalance_slack) continue;
+    pick = g;
+  }
+  // 2-3. a decode GPU with room: home socket first; the fewest decodes
+  //      (spread) or the most (pack).
   for (int pass = 0; pass < 2 && pick == kNone; ++pass) {
     for (uint32_t g = 0; g < n; ++g) {
       if (!usable(g)) continue;
       if (pass == 0 && ask.home_arena != Ask::kAnyArena && load[g].arena != ask.home_arena) continue;
-      if (pick == kNone || load[g].decodes > load[pick].decodes) pick = g;
+      if (pick == kNone) {  // (load[pick] only once there is a pick)
+        pick = g;
+      } else if (config_.decode_spread ? load[g].decodes < load[pick].decodes
+                                       : load[g].decodes > load[pick].decodes) {
+        pick = g;
+      }
     }
   }
   // 4. an idle GPU becomes decode: home socket first.
@@ -88,6 +103,12 @@ uint32_t TurnScheduler::PlaceDecode(const std::vector<GpuLoad>& load, const Ask&
 }
 
 void TurnScheduler::Tick(const std::vector<GpuLoad>& load, uint64_t now) {
+  // is there a decode GPU with room? (then a prefill GPU stepping back has no
+  // reason to start decoding: its sessions resume over there)
+  bool decode_room = false;
+  for (uint32_t g = 0; g < role_.size(); ++g) {
+    if (role_[g] == Role::kDecode && load[g].attached && load[g].decodes < config_.decode_cap) decode_room = true;
+  }
   for (uint32_t g = 0; g < role_.size(); ++g) {
     const GpuLoad& l = load[g];
     if (!l.attached) {  // nobody serves it: no role
@@ -101,7 +122,8 @@ void TurnScheduler::Tick(const std::vector<GpuLoad>& load, uint64_t now) {
     }
     if (role_[g] == Role::kIdle || !CanChange(g, now) || now < last_work_[g] + config_.idle_ms) continue;
     if (role_[g] == Role::kPrefill) {
-      SetRole(g, l.decodes > 0 ? Role::kDecode : Role::kIdle, now);
+      // back to decoding only if it has decodes and nowhere else can take them
+      SetRole(g, l.decodes > 0 && !decode_room ? Role::kDecode : Role::kIdle, now);
     } else {
       SetRole(g, Role::kIdle, now);
     }

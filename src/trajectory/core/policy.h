@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <deque>
 #include <set>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -42,6 +43,11 @@ struct PolicyConfig {
   size_t max_inflight = 8;     // copies in flight, whole node
   uint32_t max_staleness = 0;  // RL: weight versions a KV may lag behind and still be used
   bool ssd = true;             // an SSD tier exists below host (no SSD: never demote)
+  // HBM reclaim may wait this long for a parked block's queued host copy
+  // instead of dropping it (the caller retries meanwhile, and on the engine
+  // side that stalls its GPU's batch): past it, drop and recompute. Bounds
+  // the tail latency the wait can add. 0 = never wait.
+  uint64_t max_copy_wait_ms = 200;
   // GPU g sits on arena gpu_arena[g]; size = number of GPUs. Default: 1 GPU, 1 arena.
   std::vector<uint32_t> gpu_arena = {0};
 };
@@ -167,9 +173,18 @@ class Policy {
     uint64_t copies_down = 0, copies_up = 0, demotions = 0;
     uint64_t hbm_freed = 0, dup_drops = 0, skipped_unclean = 0;
     uint64_t stale_drops = 0;
+    uint64_t lost_drops = 0;   // parked KV dropped for HBM room (no clean copy to fall back on)
+    // where resumed sessions' KV came from (benchmarks)
+    uint64_t resumes_hbm = 0;      // all of it still in HBM: zero copies
+    uint64_t resumes_restore = 0;  // some of it copied back up (host / disk / another GPU)
+    uint64_t resumes_queued = 0;   // had to wait for HBM first (also counted in one of the two above)
+    uint64_t resumes_lost = 0;     // its KV had been dropped: the engine recomputed it (once per resume)
+    uint64_t recomputes = 0, recompute_tokens = 0;  // Recompute calls and the tokens they reset
     uint64_t copies_peer = 0;  // restores straight from another GPU's HBM
   };
   const Stats& stats() const { return stats_; }
+  std::string Describe(uint32_t gpu) const;  // one line of HBM / host state (diagnostics)
+  std::string StatsJson() const;             // every Stats counter, as one JSON object (benchmarks)
 
  private:
   struct OnGpu {             // one layer of one block, in one GPU's HBM
@@ -200,6 +215,7 @@ class Policy {
     uint64_t park_seq = 0;
     uint32_t inflight = 0;
     uint64_t version = 0;          // weights the oldest KV in it was computed with
+    uint64_t expedited_ns = 0;     // when HBM reclaim first waited on its host copy (0 = not waiting)
     std::vector<Layer> layers;
   };
   struct Session {
@@ -244,6 +260,7 @@ class Policy {
   void Free(Block& b, uint32_t layer, Tier tier, uint32_t gpu = 0);
   void DropReservation(Block& b, Layer& l, uint32_t gpu);
   void QueueWrites(Block& b);
+  void Expedite(Block& b);  // its queued write-throughs first (HBM waits on them)
   void DropDemotes(BlockId id);
   bool Stale(const Block& b) const { return b.version + config_.max_staleness < version_; }
   void DropStale(Block& b);  // free every copy not mid-copy; layers become lost

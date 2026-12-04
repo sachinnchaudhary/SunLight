@@ -1,6 +1,7 @@
 #include "trajectory/core/policy.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace sunlight::trajectory {
 
@@ -47,6 +48,66 @@ bool Policy::Restoring(const Layer& l) {
 
 // May this layer leave gpu's HBM? Only if nothing is copying it there or out
 // of it, and its bytes survive somewhere else: below HBM or on another GPU.
+std::string Policy::Describe(uint32_t gpu) const {
+  uint64_t blocks = 0, active = 0, parked_here = 0, clean = 0, busy = 0, droppable = 0, pages_here = 0, lost = 0;
+  for (const auto& [id, b] : blocks_) {
+    ++blocks;
+    bool here = false, is_clean = true, is_busy = false, is_lost = false;
+    for (const Layer& l : b.layers) {
+      is_lost = is_lost || l.lost;
+      const OnGpu& o = l.gpu[gpu];
+      if (!o.hbm) continue;
+      here = true;
+      is_clean = is_clean && Clean(b, l, gpu);
+      is_busy = is_busy || o.restoring || o.reading > 0 || (l.copying_down && l.write_gpu == gpu);
+    }
+    lost += is_lost;
+    if (here) pages_here += Pages(b);
+    if (b.active[gpu] > 0) {
+      ++active;
+    } else if (here) {
+      ++parked_here;
+      clean += is_clean;
+      busy += is_busy;
+      droppable += !is_busy && Alive(b) && Parked(b);
+    }
+  }
+  const uint64_t gib = 1ull << 30;
+  std::string out = "policy: blocks=" + std::to_string(blocks) + " active=" + std::to_string(active) +
+                    " parked_in_hbm=" + std::to_string(parked_here) + " (clean=" + std::to_string(clean) +
+                    " busy=" + std::to_string(busy) + " droppable=" + std::to_string(droppable) + ")" +
+                    " pages_in_hbm=" + std::to_string(pages_here) + " lost=" + std::to_string(lost) +
+                    " hbm_used=" + std::to_string(stats_.hbm_used[gpu] / gib) + "/" +
+                    std::to_string(config_.hbm_budget / gib) + "GiB";
+  for (uint32_t a = 0; a < arenas_; ++a) {
+    out += " host[" + std::to_string(a) + "]=" + std::to_string(stats_.host_used[a] / gib) + "/" +
+           std::to_string(config_.host_budget / gib) + "GiB";
+  }
+  out += " copies_down=" + std::to_string(stats_.copies_down) + " hbm_freed=" +
+         std::to_string(stats_.hbm_freed / gib) + "GiB skipped_unclean=" + std::to_string(stats_.skipped_unclean) +
+         " lost_drops=" + std::to_string(stats_.lost_drops);
+  return out;
+}
+
+std::string Policy::StatsJson() const {
+  // Counters only (no walk over the blocks): safe to read while the daemon runs.
+  const Stats& s = stats_;
+  auto kv = [](const char* k, uint64_t v) { return std::string("\"") + k + "\": " + std::to_string(v); };
+  std::string out = "{" + kv("copies_down", s.copies_down) + ", " + kv("copies_up", s.copies_up) + ", " +
+                    kv("copies_peer", s.copies_peer) + ", " + kv("demotions", s.demotions) + ", " +
+                    kv("hbm_freed_bytes", s.hbm_freed) + ", " + kv("skipped_unclean", s.skipped_unclean) + ", " +
+                    kv("dup_drops", s.dup_drops) + ", " + kv("stale_drops", s.stale_drops) + ", " +
+                    kv("lost_drops", s.lost_drops) + ", " + kv("resumes_hbm", s.resumes_hbm) + ", " +
+                    kv("resumes_restore", s.resumes_restore) + ", " + kv("resumes_queued", s.resumes_queued) + ", " +
+                    kv("resumes_lost", s.resumes_lost) + ", " + kv("recomputes", s.recomputes) + ", " +
+                    kv("recompute_tokens", s.recompute_tokens) + ", " + kv("disk_used_bytes", s.disk_used);
+  out += ", \"hbm_used_bytes\": [";
+  for (size_t g = 0; g < s.hbm_used.size(); ++g) out += (g ? ", " : "") + std::to_string(s.hbm_used[g]);
+  out += "], \"host_used_bytes\": [";
+  for (size_t a = 0; a < s.host_used.size(); ++a) out += (a ? ", " : "") + std::to_string(s.host_used[a]);
+  return out + "]}";
+}
+
 bool Policy::Clean(const Block& b, const Layer& l, uint32_t gpu) const {
   const OnGpu& here = l.gpu[gpu];
   if (!here.hbm || here.restoring || here.reading > 0 || (l.copying_down && l.write_gpu == gpu)) return false;
@@ -138,6 +199,20 @@ void Policy::QueueWrites(Block& b) {
   }
 }
 
+// Its queued write-throughs go first (park_seq 0): HBM is waiting on them.
+void Policy::Expedite(Block& b) {
+  const BlockId id = b.id;
+  std::vector<WriteKey> mine;
+  for (const WriteKey& k : write_q_) {
+    if (std::get<2>(k) == id && std::get<0>(k) != 0) mine.push_back(k);
+  }
+  for (const WriteKey& k : mine) {
+    write_q_.erase(k);
+    write_q_.insert({0, std::get<1>(k), id});
+  }
+  if (mine.empty()) QueueWrites(b);  // not queued at all (e.g. dropped from the queue): queue it
+}
+
 void Policy::DropDemotes(BlockId id) {
   for (auto it = demote_q_.begin(); it != demote_q_.end();) {
     if (std::get<3>(*it) != id) {
@@ -214,8 +289,13 @@ std::vector<TrajId> Policy::SetWeightVersion(uint64_t v, uint32_t gpu) {
         s.queued = false;
         std::erase(wait_q_, u);
       }
-      if (s.state == TrajState::kActive || s.state == TrajState::kRestoring) {
-        s.state = TrajState::kStale;  // stop now: Append refused; its lease is kept
+      // A session in the middle of a turn (active) finishes it on the KV it
+      // has: its tokens carry the version that sampled them, and the trainer's
+      // staleness mask and importance ratio deal with the lag (async RL). Its
+      // KV's staleness is applied when it pauses (Pause). One whose turn has
+      // not started yet (restoring) stops now and is recomputed.
+      if (s.state == TrajState::kRestoring) {
+        s.state = TrajState::kStale;  // Append refused; its lease is kept
       }
     }
   }
@@ -403,6 +483,15 @@ Status Policy::Pause(TrajId id) {
   if (s->state != TrajState::kActive) return Status::InvalidArgument("pause needs an active trajectory");
   s->state = TrajState::kParked;
   Release(*s);
+  // KV that crossed max_staleness while its turn ran (SetWeightVersion lets an
+  // active turn finish): dropped now that nobody reads it; the next resume
+  // finds it lost and recomputes it under the current weights. A block other
+  // sessions still use (a group's prompt) waits for the last of them.
+  for (BlockId bid : s->blocks) {
+    Block& b = blocks_.at(bid);
+    b.expedited_ns = 0;  // a new park: any wait on its host copy starts over
+    if (Stale(b) && Parked(b)) DropStale(b);
+  }
   return Status::OK();
 }
 
@@ -435,10 +524,13 @@ Status Policy::Resume(TrajId id, uint32_t gpu) {
     return sessions_.at(q).want_gpu == gpu;
   });
   if (!s->queued && nobody_ahead) {
+    const bool here = AllInHbm(*s, gpu);
     Status st = Activate(*s, gpu);
+    if (st.ok()) ++(here ? stats_.resumes_hbm : stats_.resumes_restore);
     if (st.code() != StatusCode::kBusy) return st;
   }
   if (!s->queued) {
+    ++stats_.resumes_queued;
     s->queued = true;
     s->want_gpu = gpu;
     wait_q_.push_back(id);
@@ -468,8 +560,10 @@ void Policy::AdmitWaiting() {
       }
       if (head == wait_q_.end()) break;
       Session& s = sessions_.at(*head);
+      const bool here = AllInHbm(s, g);
       const Status st = Activate(s, g);
       if (st.code() == StatusCode::kBusy) break;
+      if (st.ok()) ++(here ? stats_.resumes_hbm : stats_.resumes_restore);
       s.queued = false;  // admitted -- or its KV is lost (NeedsRecompute)
       wait_q_.erase(head);
     }
@@ -614,6 +708,9 @@ Status Policy::Recompute(TrajId id, uint64_t* from_token, uint32_t gpu) {
   }
   Status st = Activate(*s, gpu);  // room was checked: never Busy here
   if (!st.ok()) return st;
+  ++stats_.recomputes;
+  if (!stopped) ++stats_.resumes_lost;  // a parked session's KV was gone: counted once, here
+  stats_.recompute_tokens += TokensOf(id) - std::min<uint64_t>(from, TokensOf(id));
   if (from_token != nullptr) *from_token = from;
   return Status::OK();
 }
@@ -699,6 +796,84 @@ uint64_t Policy::ReclaimHbm(uint32_t gpu, uint64_t bytes) {
       Free(*b, i, Tier::kHbm, gpu);
     }
     if (freed >= bytes) break;
+  }
+  // Not enough clean KV. A parked block whose write-through to host is only
+  // queued (the host tier has room for it) becomes clean in ~100 ms: never
+  // drop it -- its writes jump the queue, and the caller gets Busy and
+  // retries. Dropping it would cost a full recompute (~1 s per 20K tokens)
+  // for a copy that was about to land.
+  //
+  // Host room is promised ONCE: every block counted here, and every write
+  // expedited earlier (park_seq 0, still queued), takes its share of the free
+  // host space. Checking each block alone against the same free space would
+  // wait on copies that can never all run (host nearly full): reclaim would
+  // say Busy forever.
+  const uint64_t pb = config_.layout.PageBytes();
+  auto missing_bytes = [&](const Block& b, const Layer& l) -> uint64_t {
+    const uint32_t pages = Pages(b);
+    if (l.host_pages >= pages || l.disk_pages >= pages) return 0;
+    return pages > l.host_reserved ? uint64_t{pages - l.host_reserved} * pb : 0;
+  };
+  std::vector<uint64_t> promised(arenas_, 0);
+  std::set<BlockId> expedited;
+  for (const WriteKey& k : write_q_) {
+    if (std::get<0>(k) != 0) continue;  // only writes already expedited
+    expedited.insert(std::get<2>(k));
+    const Block& b = blocks_.at(std::get<2>(k));
+    promised[b.arena] += missing_bytes(b, b.layers[static_cast<uint32_t>(-std::get<1>(k))]);
+  }
+  const uint64_t now_ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+  const uint64_t wait_ns = config_.max_copy_wait_ms * 1'000'000;
+  auto copy_coming = [&](const Block& b) {
+    if (config_.max_copy_wait_ms == 0) return false;
+    // waited long enough: a recompute now beats stalling the GPU's batch longer
+    if (b.expedited_ns != 0 && now_ns - b.expedited_ns > wait_ns) return false;
+    // promised already and first in line -- but if no copy at all is in
+    // flight, its write isn't running (blocked some other way): waiting
+    // frees nothing, so it may be dropped (liveness: never Busy forever)
+    if (expedited.count(b.id) != 0) return inflight_ > 0;
+    uint64_t missing = 0;
+    for (const Layer& l : b.layers) {
+      if (l.gpu[gpu].hbm) missing += missing_bytes(b, l);
+    }
+    const uint64_t used = stats_.host_used[b.arena] + promised[b.arena];
+    if (missing == 0 || used + missing > config_.host_budget) return false;
+    promised[b.arena] += missing;
+    return true;
+  };
+  // Only when the host tier is full (its copies can't run) does waiting free
+  // nothing: then drop parked KV -- same order -- and mark it lost: Recompute
+  // re-prefills it when its session resumes, instead of every session waiting
+  // on HBM that never frees. A block mid-copy or being read is skipped: it is
+  // about to become clean anyway.
+  for (Block* b : victims) {
+    if (freed >= bytes) break;
+    if (!Parked(*b)) continue;
+    bool here = false, busy = false;
+    for (const Layer& l : b->layers) {
+      const OnGpu& o = l.gpu[gpu];
+      if (!o.hbm) continue;
+      here = true;
+      busy = busy || o.restoring || o.reading > 0 || (l.copying_down && l.write_gpu == gpu);
+    }
+    if (!here || busy) continue;
+    if (copy_coming(*b)) {
+      if (b->expedited_ns == 0) b->expedited_ns = now_ns;
+      Expedite(*b);
+      continue;
+    }
+    const BlockId id = b->id;
+    std::erase_if(write_q_, [id](const WriteKey& k) { return std::get<2>(k) == id; });  // its source goes away
+    const uint32_t pages = Pages(*b);
+    for (uint32_t i = 0; i < b->layers.size(); ++i) {
+      Layer& l = b->layers[i];
+      if (!l.gpu[gpu].hbm) continue;
+      freed += LayerBytes(*b);
+      Free(*b, i, Tier::kHbm, gpu);
+      if (!OnAnyGpu(l) && l.host_pages < pages && l.disk_pages < pages) l.lost = true;
+    }
+    ++stats_.lost_drops;
   }
   stats_.hbm_freed += freed;
   return freed;

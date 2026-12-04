@@ -49,6 +49,7 @@ class PooledKv : public DeviceKv {
   void OnReady(ReadyFn fn) { ready_ = std::move(fn); }
   bool attached() const { return pool_ != nullptr; }
   uint32_t slots() const { return slots_; }
+  uint32_t FreeSlots() const;  // slots no block holds (diagnostics)
   // Page slots of `block` on this GPU, grown to `pages`. false: out of slots.
   bool Ensure(BlockId block, uint32_t pages);
   std::vector<uint32_t> SlotsOf(BlockId block) const;  // its page table here

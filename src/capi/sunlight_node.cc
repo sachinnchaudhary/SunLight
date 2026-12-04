@@ -2,6 +2,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -50,6 +52,7 @@ int sl_daemon_start(const sl_daemon_config* cfg, sl_daemon** out, const char** w
   c.node = cfg->node;
   c.clients = cfg->clients;
   c.strict = cfg->strict != 0;
+  if (cfg->decode_cap != 0) c.scheduler.decode_cap = cfg->decode_cap;
   if (cfg->timeout_ms != 0) c.timeout_ms = cfg->timeout_ms;
   c.policy.layout = KvLayout{cfg->num_layers, cfg->page_tokens, cfg->bytes_per_token_layer, cfg->head_layers};
   c.policy.hbm_budget = cfg->hbm_budget;
@@ -79,6 +82,16 @@ int sl_daemon_start(const sl_daemon_config* cfg, sl_daemon** out, const char** w
 }
 
 void sl_daemon_stop(sl_daemon* d) { delete d; }
+
+uint64_t sl_daemon_stats(sl_daemon* d, char* buf, uint64_t n) {
+  const std::string s = d->d->StatsJson();
+  if (buf != nullptr && n > 0) {
+    const uint64_t k = std::min<uint64_t>(s.size(), n - 1);
+    std::memcpy(buf, s.data(), k);
+    buf[k] = '\0';
+  }
+  return s.size();
+}
 
 int sl_connect(const char* node, uint32_t id, uint64_t timeout_ms, sl_client** out) {
   auto c = std::make_unique<sl_client>();
@@ -205,6 +218,13 @@ int sl_set_weight_version(sl_client* c, uint64_t version, uint32_t gpu, uint64_t
 
 int sl_recompute(sl_client* c, uint64_t id, uint32_t gpu, uint64_t* from_token) {
   return Ret(c->c->Recompute(id, from_token, gpu));
+}
+
+int sl_place(sl_client* c, uint64_t id, uint64_t new_tokens, uint32_t* gpu, int32_t* cold) {
+  bool is_cold = false;
+  const int r = Ret(c->c->Place(id, new_tokens, gpu, &is_cold));
+  if (cold != nullptr) *cold = is_cold ? 1 : 0;
+  return r;
 }
 
 int sl_next_note(sl_client* c, sl_note* note) {

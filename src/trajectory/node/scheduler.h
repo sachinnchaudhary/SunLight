@@ -18,9 +18,12 @@
 //     3. a decode GPU on the other socket with room      -> restore there
 //     4. an idle GPU                                     -> it becomes decode
 //     5. none                                            -> queue
-//   ROLES: a prefill GPU with no prefill for idle_ms goes back to decode
-//     (idle if it has no decodes either); a decode GPU with no decodes for
-//     idle_ms goes idle; no role changes within min_role_ms.
+//   ROLES: a prefill GPU with no prefill for idle_ms goes back to decode only
+//     if it has decodes AND every decode GPU is full (else idle: its sessions
+//     resume on the decode GPUs); a decode GPU with no decodes for idle_ms
+//     goes idle; no role changes within min_role_ms.
+//   (DECODE 1-3 with decode_spread, the default: stay only while not more than
+//     rebalance_slack decodes above the least loaded; else the FEWEST decodes.)
 // "Room": HBM for what is not already there, plus a prefill-token budget
 // (prefill) or a decode cap (decode). Prefill work spreads to the prefill GPU
 // with the least queued; decodes pack onto the busiest decode GPU with room.
@@ -36,6 +39,14 @@ struct SchedulerConfig {
   uint32_t decode_cap = 64;         // decodes per GPU before it is full
   uint64_t idle_ms = 2000;          // no work in its role this long: step back
   uint64_t min_role_ms = 500;       // no flapping
+  // Decodes go to the decode GPU with the FEWEST (spread: every rollout GPU's
+  // bandwidth in use) or the MOST (pack: fewer GPUs busy, bigger batches).
+  bool decode_spread = true;
+  // A session stays on the GPU holding its KV (zero copies) only while that GPU
+  // has at most this many decodes more than the least loaded decode GPU;
+  // beyond it, the session moves (its KV is copied, ~tens of ms over NVLink),
+  // so an imbalance can't freeze in place. With decode_spread only.
+  uint32_t rebalance_slack = 4;
 };
 
 enum class Role : uint8_t { kIdle, kPrefill, kDecode };

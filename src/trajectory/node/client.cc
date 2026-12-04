@@ -179,6 +179,20 @@ Status NodeClient::Recompute(TrajId id, uint64_t* from_token, uint32_t gpu) {
   return s;
 }
 
+Status NodeClient::Place(TrajId id, uint64_t new_tokens, uint32_t* gpu, bool* cold) {
+  Request rq;
+  rq.op = Op::kPlace;
+  rq.traj = id;
+  rq.value = new_tokens;
+  Reply rp;
+  Status s = Call(rq, &rp);
+  if (s.ok()) {
+    *gpu = static_cast<uint32_t>(rp.value);
+    *cold = rp.count == 1;
+  }
+  return s;
+}
+
 Status NodeClient::Query(TrajId id, Info* info) {
   Request rq;
   rq.op = Op::kQuery;

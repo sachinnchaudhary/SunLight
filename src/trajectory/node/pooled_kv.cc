@@ -37,6 +37,11 @@ bool PooledKv::Ensure(BlockId block, uint32_t pages) {
   return EnsureLocked(block, pages);
 }
 
+uint32_t PooledKv::FreeSlots() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return static_cast<uint32_t>(free_.size());
+}
+
 std::vector<uint32_t> PooledKv::SlotsOf(BlockId block) const {
   std::lock_guard<std::mutex> lock(mu_);
   auto it = blocks_.find(block);
